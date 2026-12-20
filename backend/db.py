@@ -1,20 +1,280 @@
+"""Database access layer for Syllabix.
+
+Two backends share one call surface so every route works unchanged on both:
+
+* **PostgreSQL** (production) when ``DATABASE_URL`` is a ``postgres://`` or
+  ``postgresql://`` URL. Connections come from a ``psycopg_pool``
+  ``ConnectionPool`` and use ``psycopg`` 3.
+* **SQLite** (local development / zero-config) otherwise, at
+  ``DATABASE_PATH``.
+
+Application code keeps writing ``?`` placeholders and reading rows by column
+name. :class:`PgConnection` translates the SQL for psycopg (``?`` -> ``%s``,
+literal ``%`` -> ``%%``, ``CURRENT_TIMESTAMP`` -> the SQLite text format) and
+emulates ``cursor.lastrowid`` with ``RETURNING id``.
+
+Schema changes live in versioned files under ``backend/migrations/<dialect>/``
+and are applied in order by :func:`run_migrations`, tracked in
+``schema_migrations``. Migrations never drop user data.
+"""
+
 import os
+import re
 import sqlite3
-import click
+from datetime import date, datetime, timezone
 from pathlib import Path
-from flask import g
+
+import click
+from flask import g, has_app_context
 
 DATABASE = os.environ.get("DATABASE_PATH", str(Path(__file__).with_name("database.db")))
+MIGRATIONS_DIR = Path(__file__).with_name("migrations")
+
+_pool = None
+
+# Tables whose primary key is a generated integer ``id``; INSERTs into these get
+# ``RETURNING id`` appended on PostgreSQL so ``cursor.lastrowid`` keeps working.
+_ID_TABLES = {
+    "users", "planner_tasks", "focus_sessions", "events", "ai_request_log",
+    "chat_threads", "chat_messages", "user_calendars", "ai_revisions",
+    "ai_revision_items", "ai_proposals", "ai_request_metrics",
+    "calendar_sync_queue",
+}
+_INSERT_RE = re.compile(r"^\s*INSERT\s+INTO\s+([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
+_PG_NOW_TEXT = "to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
 
 
-def _connect():
+def utc_now_text():
+    """UTC 'YYYY-MM-DD HH:MM:SS'. Bind it as a parameter (instead of the SQL
+    keyword CURRENT_TIMESTAMP) when writing v2 TIMESTAMPTZ columns: psycopg
+    sends str as an untyped literal, so PostgreSQL casts it to the column type
+    while SQLite stores the same text it always has."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def database_url():
+    return os.environ.get("DATABASE_URL", "").strip()
+
+
+def is_postgres():
+    url = database_url()
+    return url.startswith("postgres://") or url.startswith("postgresql://")
+
+
+def dialect():
+    return "postgres" if is_postgres() else "sqlite"
+
+
+# ---------------------------------------------------------------------------
+# PostgreSQL adapter
+# ---------------------------------------------------------------------------
+
+def translate_sql(sql):
+    """Translate SQLite-flavoured SQL to psycopg's paramstyle.
+
+    Outside single-quoted literals: ``?`` becomes ``%s`` and the bare keyword
+    ``CURRENT_TIMESTAMP`` becomes a UTC text timestamp matching SQLite's
+    ``YYYY-MM-DD HH:MM:SS`` format (legacy timestamp columns are TEXT). Every
+    literal ``%`` is doubled so psycopg does not treat it as a placeholder.
+    """
+    out = []
+    i = 0
+    n = len(sql)
+    in_string = False
+    while i < n:
+        ch = sql[i]
+        if in_string:
+            if ch == "'":
+                if i + 1 < n and sql[i + 1] == "'":
+                    out.append("''")
+                    i += 2
+                    continue
+                in_string = False
+            out.append("%%" if ch == "%" else ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_string = True
+            out.append(ch)
+        elif ch == "?":
+            out.append("%s")
+        elif ch == "%":
+            out.append("%%")
+        elif (
+            ch in "Cc"
+            and sql[i:i + 17].upper() == "CURRENT_TIMESTAMP"
+            and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_"))
+            and (i + 17 >= n or not (sql[i + 17].isalnum() or sql[i + 17] == "_"))
+        ):
+            out.append(_PG_NOW_TEXT.replace("%", "%%"))
+            i += 17
+            continue
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _normalize_value(value):
+    # SQLite hands back TEXT for every timestamp; keep that contract on PG.
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(value, date):
+        return value.isoformat()
+    return value
+
+
+class Row(dict):
+    """dict row that also supports positional access like ``sqlite3.Row``."""
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return list(self.values())[key]
+        return super().__getitem__(key)
+
+
+def _row_factory(cursor):
+    names = [col.name for col in cursor.description] if cursor.description else []
+
+    def make_row(values):
+        return Row(zip(names, (_normalize_value(v) for v in values)))
+
+    return make_row
+
+
+class PgCursor:
+    def __init__(self, conn):
+        self._conn = conn
+        self._cur = conn.cursor(row_factory=_row_factory)
+        self.lastrowid = None
+        self._prefetched = None
+
+    def execute(self, sql, params=()):
+        self._prefetched = None
+        self.lastrowid = None
+        match = _INSERT_RE.match(sql)
+        wants_id = (
+            match is not None
+            and match.group(1).lower() in _ID_TABLES
+            and "RETURNING" not in sql.upper()
+        )
+        text = translate_sql(sql)
+        if wants_id:
+            text = text.rstrip().rstrip(";") + " RETURNING id"
+        self._cur.execute(text, tuple(params) if params is not None else None)
+        if wants_id:
+            row = self._cur.fetchone()
+            self.lastrowid = row["id"] if row else None
+        return self
+
+    def executemany(self, sql, seq):
+        self._cur.executemany(translate_sql(sql), [tuple(p) for p in seq])
+        return self
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+    @property
+    def rowcount(self):
+        return self._cur.rowcount
+
+
+class PgConnection:
+    """Wraps a pooled psycopg connection with the sqlite3-style API."""
+
+    dialect = "postgres"
+
+    def __init__(self, raw):
+        self.raw = raw
+
+    def cursor(self):
+        return PgCursor(self.raw)
+
+    def execute(self, sql, params=()):
+        return self.cursor().execute(sql, params)
+
+    def executemany(self, sql, seq):
+        return self.cursor().executemany(sql, seq)
+
+    def commit(self):
+        self.raw.commit()
+
+    def rollback(self):
+        self.raw.rollback()
+
+    def close(self):
+        pass  # returned to the pool by close_db()
+
+
+def _configure_pg(conn):
+    conn.execute("SET TIME ZONE 'UTC'")
+    conn.commit()
+
+
+def get_pool():
+    global _pool
+    if _pool is None:
+        from psycopg_pool import ConnectionPool
+
+        _pool = ConnectionPool(
+            conninfo=database_url(),
+            min_size=int(os.environ.get("DB_POOL_MIN", "1")),
+            max_size=int(os.environ.get("DB_POOL_MAX", "10")),
+            timeout=float(os.environ.get("DB_POOL_TIMEOUT", "10")),
+            configure=_configure_pg,
+            open=True,
+        )
+    return _pool
+
+
+def close_pool():
+    global _pool
+    if _pool is not None:
+        _pool.close()
+        _pool = None
+
+
+# ---------------------------------------------------------------------------
+# Connection helpers
+# ---------------------------------------------------------------------------
+
+def _sqlite_connect():
     conn = sqlite3.connect(DATABASE)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
+def _connect():
+    """Open a standalone connection (used outside requests and in migrations)."""
+    if is_postgres():
+        raw = get_pool().getconn()
+        return PgConnection(raw)
+    return _sqlite_connect()
+
+
+def _release(conn):
+    if isinstance(conn, PgConnection):
+        try:
+            conn.raw.rollback()
+        except Exception:
+            pass
+        get_pool().putconn(conn.raw)
+    else:
+        conn.close()
+
+
 def get_db():
+    if not has_app_context():
+        raise RuntimeError("get_db() requires an application context")
     if "db" not in g:
         g.db = _connect()
     return g.db
@@ -23,151 +283,119 @@ def get_db():
 def close_db(e=None):
     connection = g.pop("db", None)
     if connection is not None:
-        connection.close()
+        _release(connection)
+
+
+def conn_dialect(conn):
+    return "postgres" if isinstance(conn, PgConnection) else "sqlite"
+
+
+# ---------------------------------------------------------------------------
+# Migrations
+# ---------------------------------------------------------------------------
+
+def _split_sqlite_script(script):
+    statements, buffer = [], ""
+    for line in script.splitlines(keepends=True):
+        buffer += line
+        if sqlite3.complete_statement(buffer):
+            if buffer.strip():
+                statements.append(buffer.strip())
+            buffer = ""
+    if buffer.strip() and not all(
+        part.strip().startswith("--") or not part.strip() for part in buffer.splitlines()
+    ):
+        statements.append(buffer.strip())
+    return statements
+
+
+def migration_files(kind=None):
+    folder = MIGRATIONS_DIR / (kind or dialect())
+    return sorted(p for p in folder.glob("*.sql") if re.match(r"^\d{4}_", p.name))
+
+
+def run_migrations():
+    """Apply every pending versioned migration for the active backend.
+
+    Each file runs in its own transaction and is recorded in
+    ``schema_migrations``. The baseline uses ``IF NOT EXISTS`` so it is safe on
+    databases created by the pre-migration ``init_db``.
+    """
+    applied_now = []
+    if is_postgres():
+        conn = _connect()
+        raw = conn.raw
+        try:
+            raw.execute(
+                """CREATE TABLE IF NOT EXISTS schema_migrations (
+                       version TEXT PRIMARY KEY,
+                       applied_at TIMESTAMPTZ NOT NULL DEFAULT now())"""
+            )
+            raw.commit()
+            # Serialise concurrent workers (gunicorn) racing to migrate.
+            with raw.transaction():
+                raw.execute("SELECT pg_advisory_xact_lock(724519)")
+                done = {r[0] for r in raw.execute("SELECT version FROM schema_migrations").fetchall()}
+                for path in migration_files("postgres"):
+                    version = path.stem
+                    if version in done:
+                        continue
+                    raw.execute(path.read_text(encoding="utf-8"))
+                    raw.execute("INSERT INTO schema_migrations (version) VALUES (%s)", (version,))
+                    applied_now.append(version)
+        finally:
+            _release(conn)
+        return applied_now
+
+    conn = sqlite3.connect(DATABASE, isolation_level=None)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS schema_migrations (
+                   version TEXT PRIMARY KEY,
+                   applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"""
+        )
+        done = {r[0] for r in conn.execute("SELECT version FROM schema_migrations").fetchall()}
+        for path in migration_files("sqlite"):
+            version = path.stem
+            if version in done:
+                continue
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # Re-check inside the write lock in case another worker won.
+                if conn.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version = ?", (version,)
+                ).fetchone():
+                    conn.execute("COMMIT")
+                    continue
+                for statement in _split_sqlite_script(path.read_text(encoding="utf-8")):
+                    conn.execute(statement)
+                conn.execute("INSERT INTO schema_migrations (version) VALUES (?)", (version,))
+                conn.execute("COMMIT")
+                applied_now.append(version)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+    finally:
+        conn.close()
+    return applied_now
 
 
 def init_db():
-    """Initialize the canonical database schema for fresh installations.
+    """Bring the schema up to date and seed reference data.
 
-    UTC is the storage policy for timestamp fields. Date-only deadlines remain
-    date strings (YYYY-MM-DD). due_date is nullable — a NULL value means
-    the task is unscheduled.
+    Safe to call on every start: migrations are tracked and idempotent, and
+    achievements are upserted. UTC is the storage policy for timestamps;
+    date-only deadlines remain ``YYYY-MM-DD`` strings and ``due_date`` NULL
+    means the task is unscheduled.
     """
+    run_migrations()
     connection = _connect()
-    cursor = connection.cursor()
     try:
-        cursor.executescript("""
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT UNIQUE NOT NULL,
-                email TEXT,
-                password_hash TEXT NOT NULL,
-                display_name TEXT,
-                default_focus_mins INTEGER DEFAULT 25,
-                break_mins INTEGER DEFAULT 5,
-                ai_tone TEXT DEFAULT 'balanced',
-                timezone TEXT DEFAULT 'UTC',
-                focus_notes TEXT DEFAULT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE TABLE IF NOT EXISTS planner_tasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT,
-                user_id INTEGER NOT NULL,
-                parent_id INTEGER DEFAULT NULL,
-                title TEXT NOT NULL,
-                subject TEXT DEFAULT 'General',
-                notes TEXT DEFAULT '',
-                due_date TEXT DEFAULT NULL,
-                due_time TEXT DEFAULT NULL,
-                estimated_minutes INTEGER DEFAULT 30,
-                priority INTEGER DEFAULT 2 CHECK(priority IN (1, 2, 3)),
-                completed INTEGER DEFAULT 0,
-                completed_at TIMESTAMP,
-                is_deleted INTEGER DEFAULT 0,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY(parent_id) REFERENCES planner_tasks(id) ON DELETE CASCADE,
-                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
-            );
-
-            CREATE TABLE IF NOT EXISTS focus_sessions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                username TEXT,
-                task_id INTEGER,
-                started_at TIMESTAMP NOT NULL,
-                completed_at TIMESTAMP,
-                duration_minutes INTEGER NOT NULL DEFAULT 0,
-                status TEXT NOT NULL DEFAULT 'completed'
-                    CHECK(status IN ('active', 'completed', 'abandoned')),
-                mode TEXT DEFAULT 'pomodoro',
-                paused_at TIMESTAMP,
-                total_paused_seconds INTEGER NOT NULL DEFAULT 0,
-                note TEXT DEFAULT NULL,
-                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
-                FOREIGN KEY(task_id) REFERENCES planner_tasks(id) ON DELETE SET NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                username TEXT,
-                planner_task_id INTEGER DEFAULT NULL,
-                title TEXT NOT NULL,
-                description TEXT DEFAULT '',
-                location TEXT DEFAULT '',
-                category TEXT DEFAULT 'General',
-                start_time TEXT NOT NULL,
-                end_time TEXT NOT NULL,
-                is_all_day INTEGER DEFAULT 0,
-                source TEXT DEFAULT 'calendar',
-                google_event_id TEXT DEFAULT NULL,
-                is_deleted INTEGER DEFAULT 0,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
-                FOREIGN KEY(planner_task_id) REFERENCES planner_tasks(id) ON DELETE CASCADE
-            );
-
-            CREATE TABLE IF NOT EXISTS ai_request_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                requested_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
-            );
-
-            CREATE TABLE IF NOT EXISTS google_calendar_accounts (
-                user_id INTEGER PRIMARY KEY,
-                access_token TEXT NOT NULL,
-                refresh_token TEXT,
-                token_expiry TIMESTAMP,
-                google_calendar_id TEXT DEFAULT 'primary',
-                last_synced_at TIMESTAMP,
-                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
-            );
-
-            CREATE TABLE IF NOT EXISTS achievements (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                description TEXT NOT NULL,
-                icon TEXT NOT NULL,
-                requirement_type TEXT,
-                requirement_value INTEGER
-            );
-
-            CREATE TABLE IF NOT EXISTS user_achievements (
-                user_id INTEGER NOT NULL,
-                achievement_id TEXT NOT NULL,
-                earned_at TIMESTAMP NOT NULL,
-                PRIMARY KEY(user_id, achievement_id),
-                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
-                FOREIGN KEY(achievement_id) REFERENCES achievements(id) ON DELETE CASCADE
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_planner_user_status
-                ON planner_tasks(user_id, completed, is_deleted);
-            CREATE INDEX IF NOT EXISTS idx_planner_due_date
-                ON planner_tasks(user_id, due_date);
-            CREATE INDEX IF NOT EXISTS idx_focus_user_completed
-                ON focus_sessions(user_id, completed_at);
-            CREATE INDEX IF NOT EXISTS idx_focus_active
-                ON focus_sessions(user_id, status);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_focus
-                ON focus_sessions(user_id) WHERE status = 'active';
-            CREATE INDEX IF NOT EXISTS idx_events_user_time
-                ON events(user_id, start_time, end_time);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_events_google_id
-                ON events(google_event_id) WHERE google_event_id IS NOT NULL;
-            CREATE INDEX IF NOT EXISTS idx_ai_request_user_time
-                ON ai_request_log(user_id, requested_at);
-        """)
-
         insert_achievements(connection)
         connection.commit()
     finally:
-        connection.close()
+        _release(connection)
 
 
 def insert_achievements(conn):
@@ -255,15 +483,23 @@ def insert_achievements(conn):
 
 @click.command("init-db")
 def init_db_command():
-    """Clear existing data and create fresh tables."""
+    """Apply pending migrations (non-destructive) and seed reference data."""
     init_db()
-    click.echo("Initialized the database schema.")
+    click.echo(f"Database schema is up to date ({dialect()}).")
+
+
+@click.command("db-migrate")
+def db_migrate_command():
+    """Apply pending versioned SQL migrations."""
+    applied = run_migrations()
+    click.echo("Applied: " + (", ".join(applied) if applied else "nothing (up to date)"))
 
 
 def init_app(app):
     """Registers database teardown hooks and CLI commands with Flask."""
     app.teardown_appcontext(close_db)
     app.cli.add_command(init_db_command)
+    app.cli.add_command(db_migrate_command)
 
 
 if __name__ == "__main__":

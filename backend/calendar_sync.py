@@ -10,6 +10,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from auth import require_auth
 from validator import validate_schedule
 import db
+from services.revisions import RevisionRecorder
+from services.scheduling_data import STUDY_BLOCK_SOURCES
 
 
 calendar_bp = Blueprint("calendar", __name__, url_prefix="/api/calendar")
@@ -213,6 +215,9 @@ def get_feed(user_id):
             is_all_day,
             planner_task_id,
             google_event_id,
+            source,
+            transparency,
+            sync_state,
             'event' AS entity_type
         FROM events
         WHERE user_id = ?
@@ -550,43 +555,21 @@ def delete_calendar_event(user_id, event_id):
     }), 200
 
 
-@calendar_bp.route("/apply-schedule", methods=["POST"])
-@require_auth
-def apply_schedule(user_id):
-    payload = request.get_json(silent=True) or {}
-    blocks = payload.get("blocks")
+def insert_schedule_blocks(conn, user_id, sanitized):
+    """Insert validated AI schedule blocks (local wall-clock -> UTC) as one revision.
 
-    valid, sanitized, error = validate_schedule(blocks)
-
-    if not valid:
-        return api_error(
-            error,
-            "VALIDATION_ERROR",
-            400,
-        )
-
-    if not sanitized:
-        return api_error(
-            "No schedule blocks to apply.",
-            "EMPTY_SCHEDULE",
-            400,
-        )
-
-    conn = db.get_db()
-
+    Returns ``(result, None)`` or ``(None, (message, code, status))``.
+    """
     user_tz = _user_timezone(conn, user_id)
-
     username_row = conn.execute(
         "SELECT username FROM users WHERE id = ?",
         (user_id,),
     ).fetchone()
+    username = username_row["username"] if username_row else None
 
-    username = (
-        username_row["username"]
-        if username_row
-        else None
+    recorder = RevisionRecorder(
+        conn, user_id, "chat_apply", f"Terra added {len(sanitized)} study block(s)"
     )
-
     created_ids = []
 
     for block in sanitized:
@@ -623,14 +606,11 @@ def apply_schedule(user_id):
         ).replace(tzinfo=user_tz)
 
         if end_dt <= start_dt:
-            return api_error(
+            return None, (
                 "Schedule block end time must be after start time.",
                 "INVALID_BLOCK_TIME",
                 400,
             )
-
-        start_time = _format_utc(start_dt)
-        end_time = _format_utc(end_dt)
 
         cursor = conn.execute(
             """
@@ -654,21 +634,55 @@ def apply_schedule(user_id):
                 username,
                 task_id,
                 block["title"],
-                start_time,
-                end_time,
+                _format_utc(start_dt),
+                _format_utc(end_dt),
             ),
         )
 
         created_ids.append(cursor.lastrowid)
+        recorder.created("event", cursor.lastrowid)
+
+    revision_id = recorder.finish()
+    return {"event_ids": created_ids, "revision_id": revision_id}, None
+
+
+@calendar_bp.route("/apply-schedule", methods=["POST"])
+@require_auth
+def apply_schedule(user_id):
+    payload = request.get_json(silent=True) or {}
+    blocks = payload.get("blocks")
+
+    valid, sanitized, error = validate_schedule(blocks)
+
+    if not valid:
+        return api_error(
+            error,
+            "VALIDATION_ERROR",
+            400,
+        )
+
+    if not sanitized:
+        return api_error(
+            "No schedule blocks to apply.",
+            "EMPTY_SCHEDULE",
+            400,
+        )
+
+    conn = db.get_db()
+    result, err = insert_schedule_blocks(conn, user_id, sanitized)
+    if err:
+        conn.rollback()
+        return api_error(*err)
 
     conn.commit()
 
     return jsonify({
         "message": (
-            f"Applied {len(created_ids)} "
+            f"Applied {len(result['event_ids'])} "
             "schedule block(s) to your Calendar."
         ),
-        "event_ids": created_ids,
+        "event_ids": result["event_ids"],
+        "revision_id": result["revision_id"],
     }), 201
 
 # ---------------------------------------------------------------------------
@@ -1095,6 +1109,13 @@ def _google_event_to_local(item, calendar_id):
             if is_all_day
             else 0
         ),
+
+        # Google omits "transparency" for busy events; "transparent" = free.
+        "transparency": (
+            "transparent"
+            if item.get("transparency") == "transparent"
+            else "opaque"
+        ),
     }
 
 
@@ -1133,10 +1154,19 @@ def sync_google_events_to_planner(cursor, user_id, google_events):
             start_date_str = start_raw[:10] if len(start_raw) >= 10 else None
 
         cursor.execute("""
-            SELECT id, planner_task_id FROM events 
-            WHERE user_id = ? AND google_event_id = ? AND is_deleted = 0
+            SELECT id, planner_task_id, source, is_deleted, sync_state FROM events
+            WHERE user_id = ? AND google_event_id = ?
         """, (user_id, google_event_id))
         existing_event = cursor.fetchone()
+
+        if existing_event and (
+            existing_event["source"] in STUDY_BLOCK_SOURCES
+            or existing_event["is_deleted"]
+            or str(existing_event["sync_state"] or "").startswith("pending")
+        ):
+            # Syllabix study blocks are pushed copies of local rows, not new
+            # work; deleted/pending rows must not be resurrected here.
+            continue
 
         if existing_event:
             event_id, planner_task_id = existing_event["id"], existing_event["planner_task_id"]
@@ -1173,9 +1203,10 @@ def sync_google_events_to_planner(cursor, user_id, google_events):
             new_task_id = cursor.lastrowid
 
             cursor.execute("""
-                INSERT INTO events 
-                    (user_id, planner_task_id, title, description, start_time, end_time, google_event_id, source)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'google')
+                INSERT INTO events
+                    (user_id, planner_task_id, title, description, start_time, end_time, google_event_id, source,
+                     sync_provider, sync_state)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'google', 'google', 'synced')
             """, (
                 user_id, 
                 new_task_id, 
@@ -1185,6 +1216,134 @@ def sync_google_events_to_planner(cursor, user_id, google_events):
                 g_event.get("end", {}).get("dateTime") or g_event.get("end", {}).get("date", ""),
                 google_event_id
             ))
+
+
+def ensure_calendar(conn, user_id, provider, external_id, name):
+    """Upsert a user_calendars row and return its id (hidden flag is preserved)."""
+    conn.execute(
+        """
+        INSERT INTO user_calendars (user_id, provider, external_id, name)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT (user_id, provider, external_id) DO UPDATE SET name = excluded.name
+        """,
+        (user_id, provider, external_id, name),
+    )
+    return conn.execute(
+        """
+        SELECT id FROM user_calendars
+        WHERE user_id = ? AND provider = ? AND external_id = ?
+        """,
+        (user_id, provider, external_id),
+    ).fetchone()["id"]
+
+
+def _google_event_body(row):
+    if row["is_all_day"]:
+        return {
+            "summary": row["title"],
+            "description": row["description"] or "",
+            "location": row["location"] or "",
+            "start": {"date": row["start_time"][:10]},
+            "end": {"date": row["end_time"][:10]},
+        }
+    return {
+        "summary": row["title"],
+        "description": row["description"] or "",
+        "location": row["location"] or "",
+        "start": {"dateTime": row["start_time"].replace(" ", "T") + "Z", "timeZone": "UTC"},
+        "end": {"dateTime": row["end_time"].replace(" ", "T") + "Z", "timeZone": "UTC"},
+        "transparency": "transparent" if row["transparency"] == "transparent" else "opaque",
+    }
+
+
+def process_google_sync_queue(conn, user_id, headers, calendar_id):
+    """Push queued study-block updates/deletes so remote copies never orphan.
+
+    Returns (updated, deleted, failed).
+    """
+    updated = deleted = failed = 0
+    jobs = conn.execute(
+        """
+        SELECT q.id, q.event_id, q.external_event_id, q.operation, q.attempts
+        FROM calendar_sync_queue q
+        WHERE q.user_id = ? AND q.provider = 'google' AND q.status = 'pending'
+        ORDER BY q.id
+        """,
+        (user_id,),
+    ).fetchall()
+
+    for job in jobs:
+        url = f"{GOOGLE_CALENDAR_API}/calendars/{calendar_id}/events/{job['external_event_id']}"
+        try:
+            if job["operation"] == "delete":
+                response = requests.delete(url, headers=headers, timeout=15)
+                ok = response.status_code in (200, 204, 404, 410)
+            else:
+                row = conn.execute(
+                    "SELECT * FROM events WHERE id = ? AND user_id = ?",
+                    (job["event_id"], user_id),
+                ).fetchone()
+                if row is None:
+                    ok, response = True, None
+                else:
+                    response = requests.patch(url, headers=headers, json=_google_event_body(row), timeout=15)
+                    if response.status_code in (404, 410):
+                        # Remote copy is gone: re-push as a fresh event next pass.
+                        conn.execute(
+                            """
+                            UPDATE events SET google_event_id = NULL, sync_provider = NULL,
+                                   sync_state = 'local'
+                            WHERE id = ?
+                            """,
+                            (job["event_id"],),
+                        )
+                        ok = True
+                    else:
+                        ok = response.status_code == 200
+        except requests.RequestException as exc:
+            ok, response = False, None
+            error_text = str(exc)[:500]
+        else:
+            error_text = None if ok else f"HTTP {response.status_code}"
+
+        if ok:
+            conn.execute(
+                """
+                UPDATE calendar_sync_queue
+                SET status = 'done', processed_at = ?, attempts = attempts + 1
+                WHERE id = ?
+                """,
+                (db.utc_now_text(), job["id"]),
+            )
+            if job["operation"] == "delete":
+                conn.execute(
+                    """
+                    UPDATE events SET google_event_id = NULL, sync_provider = NULL, sync_state = 'local'
+                    WHERE id = ? AND user_id = ?
+                    """,
+                    (job["event_id"], user_id),
+                )
+                deleted += 1
+            else:
+                conn.execute(
+                    "UPDATE events SET sync_state = 'synced' WHERE id = ? AND user_id = ? AND google_event_id IS NOT NULL",
+                    (job["event_id"], user_id),
+                )
+                updated += 1
+        else:
+            conn.execute(
+                """
+                UPDATE calendar_sync_queue
+                SET attempts = attempts + 1, last_error = ?,
+                    status = CASE WHEN attempts + 1 >= 5 THEN 'failed' ELSE 'pending' END
+                WHERE id = ?
+                """,
+                (error_text, job["id"]),
+            )
+            failed += 1
+
+    conn.commit()
+    return updated, deleted, failed
 
 
 @calendar_bp.route("/google/sync", methods=["POST"])
@@ -1220,6 +1379,19 @@ def google_sync(user_id):
     headers = {
         "Authorization": f"Bearer {access_token}"
     }
+
+    local_calendar_id = ensure_calendar(
+        conn, user_id, "google", calendar_id,
+        "Google Calendar" if calendar_id == "primary" else calendar_id,
+    )
+    conn.commit()
+
+    try:
+        queue_updated, queue_deleted, queue_failed = process_google_sync_queue(
+            conn, user_id, headers, calendar_id
+        )
+    except requests.RequestException:
+        queue_updated = queue_deleted = queue_failed = 0
 
     now = datetime.now(timezone.utc)
 
@@ -1309,6 +1481,7 @@ def google_sync(user_id):
                         SET is_deleted = 1
                         WHERE user_id = ?
                           AND google_event_id = ?
+                          AND sync_state NOT IN ('pending_update', 'pending_delete')
                         """,
                         (
                             user_id,
@@ -1330,7 +1503,7 @@ def google_sync(user_id):
 
                 existing = conn.execute(
                     """
-                    SELECT id
+                    SELECT id, sync_state
                     FROM events
                     WHERE user_id = ?
                       AND google_event_id = ?
@@ -1340,6 +1513,10 @@ def google_sync(user_id):
                         google_event_id,
                     ),
                 ).fetchone()
+
+                if existing and str(existing["sync_state"] or "").startswith("pending"):
+                    # Local change not yet pushed: local wins until reconciled.
+                    continue
 
                 if existing:
                     conn.execute(
@@ -1352,7 +1529,11 @@ def google_sync(user_id):
                             start_time = ?,
                             end_time = ?,
                             is_all_day = ?,
+                            transparency = ?,
+                            calendar_id = COALESCE(calendar_id, ?),
                             is_deleted = 0,
+                            sync_provider = 'google',
+                            sync_state = 'synced',
                             updated_at = CURRENT_TIMESTAMP
                         WHERE id = ?
                         """,
@@ -1363,6 +1544,8 @@ def google_sync(user_id):
                             mapped["start_time"],
                             mapped["end_time"],
                             mapped["is_all_day"],
+                            mapped["transparency"],
+                            local_calendar_id,
                             existing["id"],
                         ),
                     )
@@ -1380,9 +1563,13 @@ def google_sync(user_id):
                             end_time,
                             is_all_day,
                             source,
-                            google_event_id
+                            google_event_id,
+                            transparency,
+                            calendar_id,
+                            sync_provider,
+                            sync_state
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'google', ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'google', ?, ?, ?, 'google', 'synced')
                         """,
                         (
                             user_id,
@@ -1394,6 +1581,8 @@ def google_sync(user_id):
                             mapped["end_time"],
                             mapped["is_all_day"],
                             google_event_id,
+                            mapped["transparency"],
+                            local_calendar_id,
                         ),
                     )
 
@@ -1414,54 +1603,23 @@ def google_sync(user_id):
         )
 
     try:
+        push_sources = ("calendar",) + tuple(STUDY_BLOCK_SOURCES)
+        source_marks = ",".join("?" for _ in push_sources)
         local_only = conn.execute(
-            """
+            f"""
             SELECT *
             FROM events
             WHERE user_id = ?
               AND is_deleted = 0
-              AND source = 'calendar'
+              AND source IN ({source_marks})
               AND google_event_id IS NULL
+              AND sync_state = 'local'
             """,
-            (user_id,),
+            (user_id, *push_sources),
         ).fetchall()
 
         for row in local_only:
-            if row["is_all_day"]:
-                google_body = {
-                    "summary": row["title"],
-                    "description": row["description"] or "",
-                    "location": row["location"] or "",
-                    "start": {
-                        "date": row["start_time"][:10]
-                    },
-                    "end": {
-                        "date": row["end_time"][:10]
-                    },
-                }
-
-            else:
-                google_body = {
-                    "summary": row["title"],
-                    "description": row["description"] or "",
-                    "location": row["location"] or "",
-                    "start": {
-                        "dateTime": (
-                            row["start_time"]
-                            .replace(" ", "T")
-                            + "Z"
-                        ),
-                        "timeZone": "UTC",
-                    },
-                    "end": {
-                        "dateTime": (
-                            row["end_time"]
-                            .replace(" ", "T")
-                            + "Z"
-                        ),
-                        "timeZone": "UTC",
-                    },
-                }
+            google_body = _google_event_body(row)
 
             response = requests.post(
                 f"{GOOGLE_CALENDAR_API}/calendars/"
@@ -1485,11 +1643,15 @@ def google_sync(user_id):
             conn.execute(
                 """
                 UPDATE events
-                SET google_event_id = ?
+                SET google_event_id = ?,
+                    sync_provider = 'google',
+                    sync_state = 'synced',
+                    calendar_id = COALESCE(calendar_id, ?)
                 WHERE id = ?
                 """,
                 (
                     google_id,
+                    local_calendar_id,
                     row["id"],
                 ),
             )
@@ -1524,8 +1686,12 @@ def google_sync(user_id):
     return jsonify({
         "message": (
             f"Synced with Google Calendar: "
-            f"{pulled} pulled, {pushed} pushed."
+            f"{pulled} pulled, {pushed} pushed, "
+            f"{queue_updated} updated, {queue_deleted} removed."
         ),
         "pulled": pulled,
         "pushed": pushed,
+        "reconciled_updates": queue_updated,
+        "reconciled_deletes": queue_deleted,
+        "reconcile_failures": queue_failed,
     }), 200

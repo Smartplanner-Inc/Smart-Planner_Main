@@ -22,13 +22,18 @@ Managing academic deadlines, extra-curriculars, and study schedules can quickly 
 - **⏱️ Focus Mode & Soundscapes**: Built-in Pomodoro, Deep Work, and Exam Crunch focus timers with persistent state restoration across browser reloads.
 - **📅 Google Calendar Sync**: OAuth 2.0 integration to sync focus blocks and deadlines directly with Google Calendar.
 - **🎮 Gamification & Achievements**: Dynamic achievement tracking for study streaks, session counts, and focus time milestones.
+- **🧠 Syllabix Intelligence v2**:
+  - **Rebalance** re-plans study blocks with Monte Carlo Tree Search (UCT). It respects prerequisites, working hours, all-day busy events, hidden calendars and buffer gaps, and never moves your own events. It returns a recommended plan plus "Balanced Pacing" and "Front-Loaded Before Exams" alternatives, with per-day load and risk.
+  - **Syllabus ingest** reads a PDF or pasted text with OpenAI Structured Outputs. It resolves dates like "due Friday" or "Week 3" against your semester start, and builds a prerequisite DAG.
+  - **Conflict-safe undo/restore** records every AI change. It asks before overwriting edits you made afterwards, and reconciles synced Google Calendar events instead of orphaning them.
+  - **Persistent Terra chat threads** stream over SSE, with clear states for refusals, timeouts and a missing API key.
 - **🔒 Cross-User Security**: Strict IDOR protection, session isolation, user-scoped local storage, and CSRF token validation on all state-modifying endpoints.
 
 ---
 
 ## 🛠️ Tech Stack
 
-- **Backend**: Python 3.12+, Flask, SQLite (PRAGMA foreign keys enabled)
+- **Backend**: Python 3.12+, Flask, PostgreSQL via psycopg 3 + psycopg_pool (set `DATABASE_URL`), or SQLite as a zero-config fallback. Versioned SQL migrations live in `backend/migrations/`.
 - **Frontend**: Vanilla JavaScript (ES6+), Modern CSS (`hub.css`), Jinja2 Templates, Lucide Icons
 - **APIs & Integrations**: OpenAI API, Google Calendar API (OAuth 2.0)
 - **Deployment & Hosting**: Render
@@ -45,14 +50,19 @@ Smart-Planner_Main/
 │   ├── auth.py             # User authentication & session management
 │   ├── db.py               # Canonical database schema & connection helper
 │   ├── focus.py            # Focus mode session management
+│   ├── intelligence.py     # /api/intelligence: rebalance, ingest, revisions, metrics
+│   ├── migrations/         # Versioned .sql migrations (postgres/ and sqlite/)
+│   ├── services/           # MCTS scheduler, OpenAI client, ingest, revisions, DAG, dates
 │   ├── planner.py          # Task CRUD & subtask recursive logic
 │   └── validator.py        # Schedule payload validation
 ├── static/
 │   ├── ai.js               # Terra AI frontend chat controller
+│   ├── intelligence.js     # Rebalance / syllabus / history panels
 │   ├── focus.js            # Focus session timer & audio controls
 │   ├── hub.css             # Main stylesheet & theme definitions
 │   └── planner.js          # Task manager frontend controller
 ├── templates/              # Jinja2 HTML layout templates
+├── tests/                  # pytest suite (SQLite by default, Postgres via TEST_DATABASE_URL)
 ├── .env.example            # Environment setup template
 ├── .gitignore              # Repository exclusions
 ├── build.sh                # Production build pipeline
@@ -94,16 +104,24 @@ Smart-Planner_Main/
    ```
    Edit `.env` to include your Flask `SECRET_KEY`, `OPENAI_API_KEY`, and Google OAuth credentials.
 
-5. **Initialize the canonical database:**
+5. **Initialize the database (applies all pending migrations; safe to re-run on existing data):**
    ```bash
    flask init-db
    ```
+   To use PostgreSQL, set `DATABASE_URL=postgresql://...` first. `flask db-migrate` applies only new migrations.
 
 6. **Run the development server:**
    ```bash
    python app.py
    ```
    Navigate to `http://127.0.0.1:5000` in your web browser.
+
+7. **Run the tests:**
+   ```bash
+   pytest
+   # against a disposable PostgreSQL database (migrations are applied; test users are added):
+   TEST_DATABASE_URL=postgresql://user@localhost:5432/syllabix_test pytest
+   ```
 
 ---
 

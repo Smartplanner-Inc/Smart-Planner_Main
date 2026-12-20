@@ -4,11 +4,12 @@ import streaks
 
 
 def unlock(conn, user_id, achievement_id):
-    """Grant an achievement idempotently (INSERT OR IGNORE)."""
+    """Grant an achievement idempotently (portable SQLite/PostgreSQL upsert)."""
     conn.execute(
-        """INSERT OR IGNORE INTO user_achievements
+        """INSERT INTO user_achievements
            (user_id, achievement_id, earned_at)
-           VALUES (?, ?, ?)""",
+           VALUES (?, ?, ?)
+           ON CONFLICT (user_id, achievement_id) DO NOTHING""",
         (user_id, achievement_id, datetime.now(timezone.utc).isoformat(timespec="seconds")),
     )
 
@@ -97,7 +98,7 @@ def check_achievements(user_id):
                                  FROM focus_sessions
                                 WHERE user_id = ? AND status = 'completed'
                                 GROUP BY DATE(completed_at)
-                           )""",
+                           ) AS daily""",
                         (user_id,),
                     ).fetchone()[0] >= req_value
                 )
@@ -110,7 +111,7 @@ def check_achievements(user_id):
                                  FROM focus_sessions
                                 WHERE user_id = ? AND status = 'completed'
                                 GROUP BY DATE(completed_at)
-                           )""",
+                           ) AS daily""",
                         (user_id,),
                     ).fetchone()[0] >= req_value
                 )

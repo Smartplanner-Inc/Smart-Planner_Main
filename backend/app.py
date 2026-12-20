@@ -30,6 +30,7 @@ import ai
 import calendar_sync
 import db
 import focus
+import intelligence
 import planner
 import streaks
 
@@ -66,11 +67,19 @@ app.register_blueprint(planner.planner_bp)
 app.register_blueprint(calendar_sync.calendar_bp)
 app.register_blueprint(ai.ai_bp)
 app.register_blueprint(focus.focus_bp)
+app.register_blueprint(intelligence.intelligence_bp)
+
+# 25 MB cap for syllabus PDF uploads (the ingest service enforces 10 MB per PDF).
+app.config.setdefault("MAX_CONTENT_LENGTH", 25 * 1024 * 1024)
 
 
 @app.teardown_appcontext
 def close_database(exception=None):
     db.close_db(exception)
+
+
+app.cli.add_command(db.init_db_command)
+app.cli.add_command(db.db_migrate_command)
 
 
 @app.context_processor
@@ -129,6 +138,13 @@ def not_found(e):
     if request.path.startswith("/api/") or request.is_json or request.headers.get("X-Requested-With") == "XMLHttpRequest":
         return jsonify({"error": "Not found.", "code": "NOT_FOUND"}), 404
     return render_template("404.html"), 404
+
+
+@app.errorhandler(413)
+def payload_too_large(e):
+    if request.path.startswith("/api/") or request.is_json or request.headers.get("X-Requested-With") == "XMLHttpRequest":
+        return jsonify({"error": "That upload is too large.", "code": "PAYLOAD_TOO_LARGE"}), 413
+    return render_template("500.html"), 413
 
 
 @app.errorhandler(500)
